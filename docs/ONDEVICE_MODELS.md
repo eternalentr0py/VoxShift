@@ -6,39 +6,39 @@ app's private storage.
 
 ## Contract
 
-The model must:
+* one waveform-to-waveform streaming model, causal, fixed chunk size
+* input `audio`: float32, shape `[1, chunk]`, mono, at `sample_rate`
+* output: float32, same number of samples
+* optional recurrent state: each state tensor is an extra input whose value is the matching extra
+  output of the previous call (zeros on the first call)
+* optional scalar input `[1]` that receives the pitch setting in semitones
 
-* Accept a single input tensor named `input` of shape `[1, N]` (or `[N]`) float32, where N is a
-  fixed frame size in samples at 16 kHz.
-* Produce a single output tensor named `output` of the same shape and type.
-* Be a pure feed-forward conversion: same length in, same length out, no state across frames
-  (or the state must be internal and the model must tolerate independent frames).
-
-Optional metadata in the JSON sidecar:
+## Config file
 
 ```json
 {
   "sample_rate": 16000,
-  "frame_samples": 320,
-  "input_name": "input",
-  "output_name": "output",
-  "notes": "optional free text"
+  "chunk": 640,
+  "input": "audio",
+  "output": "audio_out",
+  "pitch_input": "pitch",
+  "states": [ { "in": "state_in", "out": "state_out", "shape": [1, 8] } ]
 }
 ```
 
-If the JSON is missing, the engine assumes 16 kHz and tries common input/output names.
+`input`, `output`, `pitch_input` and `states` are optional. Defaults: `audio` / `audio`.
 
-## Making a test model
+## Check the path first
 
-```bash
-python tools/make_test_model.py -o test.onnx
-```
+`python tools/make_test_model.py` writes `test_gain.onnx` and `test_gain.json`, a toy model that
+halves the volume and passes a state through. If you hear the volume drop, file picking, ONNX
+Runtime, state feedback and the pitch input all work.
 
-That writes a tiny identity (or mild pitch) model you can use to verify the on-device path end-to-end
-without a real voice-conversion network.
+## Honest limits
 
-## Real models
-
-Most public RVC / So-VITS / etc. checkpoints are not streaming ONNX with this exact I/O shape.
-You will need to export or re-wrap your model (or run conversion on a server and use the Cloud AI
-engine instead).
+* Most popular voice conversion systems (RVC and similar) are not a single streaming ONNX graph:
+  they combine a content encoder, a pitch extractor and a generator, and need context windows.
+  They need an adapter that exports them to this contract, or you run them in the cloud server.
+* Phone CPUs struggle with large models. If you hear dropouts, raise the buffer on the Voice tab,
+  or move the model to the cloud server.
+* I have not tested any real voice model against this engine.
