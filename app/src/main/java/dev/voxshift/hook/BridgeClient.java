@@ -82,16 +82,17 @@ final class BridgeClient {
             if (f.type == Wire.TYPE_BYE) {
                 close();
                 lostAtMs = 0;
+                nextTryMs = now + RETRY_MS;
                 return PASS;
             }
             if (f.type != Wire.TYPE_AUDIO || f.seq != seq || f.payload.length != len) {
-                throw new IOException("bad reply");
+                throw new IOException("desync");
             }
-            System.arraycopy(f.payload, 0, pcm, 0, len);
             seq++;
+            System.arraycopy(f.payload, 0, pcm, 0, len);
             lostAtMs = 0;
             return PROCESSED;
-        } catch (Exception e) {
+        } catch (IOException e) {
             close();
             lostAtMs = now;
             nextTryMs = now + RETRY_MS;

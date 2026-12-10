@@ -1,152 +1,260 @@
 #!/usr/bin/env python3
-"""VoxShift cloud server - wire protocol + converter plug-in."""
+"""VoxShift cloud server.
 
-from __future__ import annotations
+Speaks the VoxShift wire protocol v1 (docs/PROTOCOL.md): the phone app sends mono int16 audio
+blocks, the server runs them through a converter and returns a block of the same length.
 
+Run:
+    python voxshift_server.py --converter passthrough
+    python voxshift_server.py --converter pitch            # numpy test converter, not AI
+    python voxshift_server.py --converter my_model:MyConverter   # your own AI model, see below
+
+Plugging in an AI model: write a module exposing a Converter subclass (see `Converter` and
+`WindowedConverter`) and pass --converter module:ClassName. Put the module next to this file or
+on PYTHONPATH. VoxShift does not ship any voice models.
+"""
 import argparse
+import asyncio
 import importlib
-import socket
-import socketserver
+import ssl
 import struct
 import sys
-from typing import Protocol
 
-MAGIC = b"VOX1"
-VERSION = 1
-HEADER_SIZE = 16  # magic(4) + version(2) + sample_rate(4) + channels(2) + frame_samples(4)
+import numpy as np
 
-
-def pack_header(sample_rate: int, channels: int, frame_samples: int) -> bytes:
-    return struct.pack(">4sH I H I", MAGIC, VERSION, sample_rate, channels, frame_samples)
-
-
-def unpack_header(data: bytes):
-    magic, ver, sr, ch, fs = struct.unpack(">4sH I H I", data)
-    return magic, ver, sr, ch, fs
+MAGIC = 0x56585331
+TYPE_AUDIO = 1
+TYPE_CONTROL = 2
+STATUS_OK = 0
+STATUS_REFUSED = 1
+MAX_PAYLOAD = 1 << 20
 
 
-class Converter(Protocol):
-    def process(self, pcm: bytes, sample_rate: int, channels: int) -> bytes:
-        """pcm is s16le interleaved. Return same (or similar) length s16le."""
-        ...
+# --------------------------------------------------------------------------- converters
+
+class Converter:
+    """Base class. One instance is created per client connection."""
+
+    def __init__(self, rate: int, **opts):
+        self.rate = rate
+        self.params = {}
+
+    def set_param(self, key: str, value: float) -> None:
+        self.params[key] = value
+
+    def convert(self, x: np.ndarray) -> np.ndarray:
+        """x: float32 mono in [-1, 1]. Return float32 audio of the same length."""
+        raise NotImplementedError
 
 
-class PitchShifter:
-    """Simple test converter: pitch shift via naive resampling (not high quality)."""
-
-    def __init__(self, semitones: float = 4.0):
-        self.ratio = 2 ** (semitones / 12.0)
-
-    def process(self, pcm: bytes, sample_rate: int, channels: int) -> bytes:
-        import array
-
-        if channels != 1:
-            # only mono for this toy
-            return pcm
-        samples = array.array("h")
-        samples.frombytes(pcm)
-        n = len(samples)
-        if n == 0:
-            return pcm
-        out_n = n
-        out = array.array("h", [0] * out_n)
-        for i in range(out_n):
-            src = i * self.ratio
-            i0 = int(src)
-            if i0 >= n - 1:
-                out[i] = samples[n - 1]
-            else:
-                frac = src - i0
-                out[i] = int(samples[i0] * (1 - frac) + samples[i0 + 1] * frac)
-        return out.tobytes()
+class PassthroughConverter(Converter):
+    def convert(self, x):
+        return x
 
 
-class VoxServer(socketserver.ThreadingTCPServer):
-    allow_reuse_address = True
+class PitchConverter(Converter):
+    """Two-tap granular pitch shifter (a test converter, not AI). Same algorithm as the app's
+    built-in test shifter."""
 
-    def __init__(self, host: str, port: int, converter: Converter):
-        self.converter = converter
-        super().__init__((host, port), VoxHandler)
+    def __init__(self, rate, **opts):
+        super().__init__(rate)
+        self.win = int(rate * 0.060)
+        self.hist = np.zeros(self.win + 16, dtype=np.float32)
+        self.phase = 0.0
+        self.ratio = 1.0
+
+    def set_param(self, key, value):
+        super().set_param(key, value)
+        if key == "pitch":
+            self.ratio = 2.0 ** (value / 12.0)
+
+    def convert(self, x):
+        n = len(x)
+        H = len(self.hist)
+        buf = np.concatenate([self.hist, x]).astype(np.float64)
+        inc = (1.0 - self.ratio) / self.win
+        ph = self.phase + inc * np.arange(1, n + 1)
+        y = np.zeros(n)
+        idx = H + np.arange(n)
+        for tap in (0, 1):
+            p = (ph + 0.5 * tap) % 1.0
+            delay = p * self.win + 2.0
+            g = 0.5 - 0.5 * np.cos(2.0 * np.pi * p)
+            rp = idx - delay
+            i0 = np.floor(rp).astype(np.int64)
+            fr = rp - i0
+            y += g * (buf[i0] * (1.0 - fr) + buf[i0 + 1] * fr)
+        self.phase = float(ph[-1] % 1.0)
+        self.hist = buf[-H:].astype(np.float32)
+        return y.astype(np.float32)
 
 
-class VoxHandler(socketserver.BaseRequestHandler):
-    def handle(self):
-        sock: socket.socket = self.request
-        sock.settimeout(30.0)
+class WindowedConverter(Converter):
+    """Helper for models that need left context (HuBERT/ContentVec style).
+
+    Subclass and implement `model(window) -> audio` returning an array of the same length as
+    `window`. The converter keeps the last `context_ms` of input, feeds context + new block to the
+    model and returns only the part that corresponds to the new block.
+    """
+
+    context_ms = 400
+
+    def __init__(self, rate, **opts):
+        super().__init__(rate)
+        self.ctx = int(rate * self.context_ms / 1000)
+        self.hist = np.zeros(0, dtype=np.float32)
+
+    def model(self, window: np.ndarray) -> np.ndarray:
+        raise NotImplementedError
+
+    def convert(self, x):
+        window = np.concatenate([self.hist, x])
+        y = self.model(window)
+        if len(y) != len(window):
+            raise ValueError("model() must return the same number of samples it was given")
+        self.hist = window[-self.ctx:] if self.ctx > 0 else window[:0]
+        return y[-len(x):]
+
+
+BUILTIN = {"passthrough": PassthroughConverter, "pitch": PitchConverter}
+
+
+def load_converter_class(spec: str):
+    if spec in BUILTIN:
+        return BUILTIN[spec]
+    if ":" not in spec:
+        raise SystemExit(f"unknown converter '{spec}' (built-ins: {', '.join(BUILTIN)}; or module:Class)")
+    mod_name, cls_name = spec.split(":", 1)
+    mod = importlib.import_module(mod_name)
+    return getattr(mod, cls_name)
+
+
+# --------------------------------------------------------------------------- protocol
+
+def pcm_to_float(b: bytes) -> np.ndarray:
+    return np.frombuffer(b, dtype="<i2").astype(np.float32) / 32768.0
+
+
+def float_to_pcm(x: np.ndarray, n: int) -> bytes:
+    if len(x) < n:
+        x = np.concatenate([x, np.zeros(n - len(x), dtype=np.float32)])
+    x = np.clip(np.rint(x[:n] * 32768.0), -32768, 32767).astype("<i2")
+    return x.tobytes()
+
+
+async def read_hello(reader):
+    magic, = struct.unpack(">I", await reader.readexactly(4))
+    if magic != MAGIC:
+        raise ValueError("bad magic")
+    n, = struct.unpack(">H", await reader.readexactly(2))
+    pkg = (await reader.readexactly(n)).decode("utf-8", "replace")
+    rate, ch, _ = struct.unpack(">IBB", await reader.readexactly(6))
+    if not 8000 <= rate <= 192000 or not 1 <= ch <= 8:
+        raise ValueError("unsupported format")
+    return pkg, rate, ch
+
+
+def reply(status: int) -> bytes:
+    return struct.pack(">IBBBB", MAGIC, status, 0, 0, 0)
+
+
+def parse_control(payload: bytes):
+    for line in payload.decode("utf-8", "replace").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            try:
+                yield k.strip(), float(v)
+            except ValueError:
+                pass
+
+
+class Server:
+    def __init__(self, converter_cls, max_clients: int, verbose: bool):
+        self.converter_cls = converter_cls
+        self.max_clients = max_clients
+        self.verbose = verbose
+        self.clients = 0
+
+    async def handle(self, reader, writer):
+        peer = writer.get_extra_info("peername")
         try:
-            hdr = self._recv_exact(HEADER_SIZE)
-            if not hdr:
+            pkg, rate, ch = await read_hello(reader)
+            if self.clients >= self.max_clients:
+                writer.write(reply(STATUS_REFUSED))
+                await writer.drain()
                 return
-            magic, ver, sample_rate, channels, frame_samples = unpack_header(hdr)
-            if magic != MAGIC or ver != VERSION:
+            if ch != 1:
+                writer.write(reply(STATUS_REFUSED))
+                await writer.drain()
                 return
-            # echo handshake
-            sock.sendall(pack_header(sample_rate, channels, frame_samples))
-
-            while True:
-                meta = self._recv_exact(8)
-                if not meta:
-                    break
-                seq, samples = struct.unpack(">II", meta)
-                nbytes = samples * channels * 2
-                pcm = self._recv_exact(nbytes)
-                if pcm is None or len(pcm) != nbytes:
-                    break
-                out = self.server.converter.process(pcm, sample_rate, channels)
-                # keep original sample count for simplicity
-                out_samples = len(out) // (channels * 2)
-                sock.sendall(struct.pack(">II", seq, out_samples) + out)
-        except (ConnectionResetError, BrokenPipeError, socket.timeout, struct.error):
+            self.clients += 1
+            try:
+                conv = self.converter_cls(rate)
+                writer.write(reply(STATUS_OK))
+                await writer.drain()
+                if self.verbose:
+                    print(f"[{peer}] {pkg} {rate} Hz connected", flush=True)
+                loop = asyncio.get_running_loop()
+                while True:
+                    hdr = await reader.readexactly(9)
+                    ftype, seq, ln = struct.unpack(">BII", hdr)
+                    if ln > MAX_PAYLOAD:
+                        raise ValueError("payload too large")
+                    payload = await reader.readexactly(ln)
+                    if ftype == TYPE_CONTROL:
+                        for k, v in parse_control(payload):
+                            conv.set_param(k, v)
+                        continue
+                    if ftype != TYPE_AUDIO:
+                        continue
+                    x = pcm_to_float(payload)
+                    y = await loop.run_in_executor(None, conv.convert, x)
+                    out = float_to_pcm(np.asarray(y, dtype=np.float32), len(x))
+                    writer.write(struct.pack(">BII", TYPE_AUDIO, seq, len(out)) + out)
+                    await writer.drain()
+            finally:
+                self.clients -= 1
+        except (asyncio.IncompleteReadError, ConnectionError, ValueError):
             pass
         finally:
+            if self.verbose:
+                print(f"[{peer}] closed", flush=True)
             try:
-                sock.close()
+                writer.close()
             except Exception:
                 pass
 
-    def _recv_exact(self, n: int) -> bytes | None:
-        buf = b""
-        while len(buf) < n:
-            chunk = self.request.recv(n - len(buf))
-            if not chunk:
-                return None if not buf else buf
-            buf += chunk
-        return buf
+
+async def serve(args):
+    srv = Server(load_converter_class(args.converter), args.max_clients, args.verbose)
+    ctx = None
+    if args.tls_cert:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(args.tls_cert, args.tls_key)
+    server = await asyncio.start_server(srv.handle, args.host, args.port, ssl=ctx)
+    port = server.sockets[0].getsockname()[1]
+    print(f"LISTENING {port}", flush=True)
+    async with server:
+        await server.serve_forever()
 
 
-def load_converter(spec: str) -> Converter:
-    if ":" not in spec:
-        raise SystemExit("converter must be module.path:ClassName")
-    mod_name, cls_name = spec.rsplit(":", 1)
-    mod = importlib.import_module(mod_name)
-    cls = getattr(mod, cls_name)
-    return cls()
-
-
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description="VoxShift cloud server")
-    ap.add_argument("--host", default="0.0.0.0")
-    ap.add_argument("--port", type=int, default=8765)
-    ap.add_argument(
-        "--converter",
-        default=None,
-        help="module:Class implementing process(pcm, sr, ch) -> bytes",
-    )
-    ap.add_argument("--semitones", type=float, default=4.0, help="for built-in PitchShifter")
-    args = ap.parse_args()
-
-    if args.converter:
-        converter = load_converter(args.converter)
-    else:
-        converter = PitchShifter(semitones=args.semitones)
-
-    server = VoxServer(args.host, args.port, converter)
-    print(f"VoxShift server on {args.host}:{args.port}", flush=True)
+    ap.add_argument("--converter", default="passthrough",
+                    help="passthrough | pitch | module:ClassName")
+    ap.add_argument("--host", default="127.0.0.1",
+                    help="bind address (use 0.0.0.0 for LAN/VPN; there is no authentication)")
+    ap.add_argument("--port", type=int, default=47200)
+    ap.add_argument("--max-clients", type=int, default=2)
+    ap.add_argument("--tls-cert")
+    ap.add_argument("--tls-key")
+    ap.add_argument("--verbose", action="store_true")
+    args = ap.parse_args(argv)
+    sys.path.insert(0, ".")
     try:
-        server.serve_forever()
+        asyncio.run(serve(args))
     except KeyboardInterrupt:
-        print("\nshutting down")
-        server.shutdown()
+        pass
 
 
 if __name__ == "__main__":

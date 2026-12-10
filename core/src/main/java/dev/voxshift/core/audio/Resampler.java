@@ -8,9 +8,9 @@ import java.util.Arrays;
  * Algorithmic delay is {@code half} input samples.
  */
 public final class Resampler {
-    private static final int RES = 64;
+    private static final int RES = 256; // kernel table points per input sample
 
-    private final double step;
+    private final double step;   // input samples consumed per output sample
     private final int half;      // kernel half width in input samples
     private final float[] table; // kernel for x in [0, half]
     private float[] buf;

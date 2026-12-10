@@ -2,7 +2,7 @@ package de.robv.android.xposed.callbacks;
 
 /** Compile-time stub. */
 public abstract class XC_LoadPackage {
-    public static class LoadPackageParam {
+    public static final class LoadPackageParam {
         public String packageName;
         public String processName;
         public ClassLoader classLoader;

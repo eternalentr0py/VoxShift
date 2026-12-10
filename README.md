@@ -48,6 +48,27 @@ Local build: `./gradlew :app:assembleDebug` (JDK 17 and the Android SDK).
 1. Install the APK, get your temporary root, load Zygisk Next + LSPosed.
 2. LSPosed → Modules → **VoxShift** on → tick the apps whose voice should change.
 3. Open VoxShift → Voice tab → pick an engine → press the power button.
+4. Force-stop the ticked app and reopen it. When it records, it appears on the Activity tab.
+5. **Hear myself** on the Voice tab tests an engine without any hook (headphones!).
+
+## Limits you should know about
+
+* **Only Java `AudioRecord` capture is hooked.** Apps that capture through native AAudio/OpenSL ES
+  (many games, some call apps) or `MediaRecorder` are not affected. "Works in every app" is not true
+  of this version. A native hook would be a separate, riskier project.
+* **Latency.** Expect roughly 100-400 ms depending on engine and buffer setting. AI engines need it.
+* **If VoxShift is not running, ticked apps use your real microphone.** If it is running but the
+  engine fails, apps hear silence unless you turn on "Send my real voice if conversion fails".
+* The hook reaches VoxShift over loopback TCP (the target app needs the INTERNET permission) or an abstract
+  local socket (some Android versions block that between apps). If an app never shows up on the Activity tab,
+  load the hook log there: it says why the connection failed.
+* The loopback port has no authentication, so another app on the phone could connect to it. It can
+  only get its own audio echoed back, but be aware of it.
+* Root and injection are visible to apps that look for them. Banking apps and competitive games may
+  refuse to run or ban the account. Only tick apps you are willing to test with.
+* Your microphone audio leaves the phone when you use Cloud AI. Run the server yourself, on a
+  network you trust, and use TLS or a VPN across anything else.
+* Use it for your own voice. Do not use it to impersonate other people.
 
 ## Layout
 

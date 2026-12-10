@@ -12,8 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-
 rootProject.name = "VoxShift"
-include(":app")
-include(":core")
-include(":xposed-stub")
+include(":core", ":xposed-stub", ":app")
