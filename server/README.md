@@ -1,28 +1,37 @@
-# VoxShift cloud server
+# VoxShift server
 
-Minimal TCP server that speaks the VoxShift wire protocol and hands each frame to a converter
-plug-in. Drop in any model that turns PCM into PCM.
-
-## Run
-
-```bash
+```
 pip install -r requirements.txt
-python voxshift_server.py --host 0.0.0.0 --port 8765
+python voxshift_server.py --converter pitch          # numpy test converter (not AI)
+python voxshift_server.py --converter my_model:MyConverter --host 0.0.0.0
 ```
 
-Point the VoxShift app (Cloud AI engine) at this host:port on your LAN or via a tunnel.
+Then in the app: Voice tab -> Cloud AI -> server address and port (default 47200) -> Test connection.
 
-## Converter interface
+There is no authentication. Keep it on `127.0.0.1` (with `adb reverse tcp:47200 tcp:47200`), your
+home network, or a VPN. Use `--tls-cert` and `--tls-key` and the TLS switch if it crosses a network
+you do not trust. Your microphone audio goes to this server.
 
-Implement a class with:
+## Plugging in a voice model
+
+Create `my_model.py` next to `voxshift_server.py`:
 
 ```python
-def process(self, pcm: bytes, sample_rate: int, channels: int) -> bytes:
-    """pcm is s16le. Return same length (or close) s16le."""
-    ...
+import numpy as np
+from voxshift_server import WindowedConverter
+
+class MyConverter(WindowedConverter):
+    context_ms = 500                    # how much past audio the model wants
+
+    def __init__(self, rate, **opts):
+        super().__init__(rate)
+        self.net = load_your_model()    # once per connection
+
+    def model(self, window: np.ndarray) -> np.ndarray:
+        # window: float32 mono at the connection's rate (16 kHz), context + new audio
+        # return float32 audio of exactly the same length
+        return self.net.convert(window, pitch=self.params.get("pitch", 0.0))
 ```
 
-and pass an instance via `--converter path.to.module:ClassName` or use the built-in
-`PitchShifter` for testing.
-
-See `voxshift_server.py` for the full contract and the test converter.
+`set_param("pitch", ...)` is called when the slider moves. VoxShift does not ship or endorse any
+particular model. Only convert voices you have the right to use.
