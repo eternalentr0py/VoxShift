@@ -1,54 +1,59 @@
 package dev.voxshift.core.audio;
 
-/** Simple float ring buffer. Not thread-safe by itself. */
+/** Minimal growable float FIFO (single-threaded). */
 public final class FloatFifo {
-    private final float[] buf;
+    private float[] data;
     private int head;
     private int size;
 
-    public FloatFifo(int capacity) {
-        if (capacity < 1) throw new IllegalArgumentException("capacity");
-        this.buf = new float[capacity];
+    public FloatFifo(int initialCapacity) {
+        data = new float[Math.max(16, initialCapacity)];
     }
 
-    public int capacity() { return buf.length; }
-    public int size() { return size; }
-    public int free() { return buf.length - size; }
+    public int size() {
+        return size;
+    }
 
     public void clear() {
         head = 0;
         size = 0;
     }
 
-    public void write(float[] src, int off, int len) {
-        if (len > free()) throw new IllegalStateException("fifo full");
-        int first = Math.min(len, buf.length - ((head + size) % buf.length));
-        System.arraycopy(src, off, buf, (head + size) % buf.length, first);
-        if (first < len) {
-            System.arraycopy(src, off + first, buf, 0, len - first);
-        }
-        size += len;
+    public void push(float[] src, int off, int n) {
+        if (n <= 0) return;
+        ensure(size + n);
+        int tail = (head + size) % data.length;
+        int first = Math.min(n, data.length - tail);
+        System.arraycopy(src, off, data, tail, first);
+        if (first < n) System.arraycopy(src, off + first, data, 0, n - first);
+        size += n;
     }
 
-    public int read(float[] dst, int off, int len) {
-        int n = Math.min(len, size);
-        if (n == 0) return 0;
-        int first = Math.min(n, buf.length - head);
-        System.arraycopy(buf, head, dst, off, first);
-        if (first < n) {
-            System.arraycopy(buf, 0, dst, off + first, n - first);
-        }
-        head = (head + n) % buf.length;
-        size -= n;
-        return n;
+    public void pushZeros(int n) {
+        if (n <= 0) return;
+        push(new float[n], 0, n);
     }
 
-    public void peek(float[] dst, int off, int len) {
-        if (len > size) throw new IllegalArgumentException("peek past size");
-        int first = Math.min(len, buf.length - head);
-        System.arraycopy(buf, head, dst, off, first);
-        if (first < len) {
-            System.arraycopy(buf, 0, dst, off + first, len - first);
-        }
+    /** Pops up to n samples into dst; returns how many were actually available. */
+    public int pop(float[] dst, int off, int n) {
+        int k = Math.min(n, size);
+        int first = Math.min(k, data.length - head);
+        System.arraycopy(data, head, dst, off, first);
+        if (first < k) System.arraycopy(data, 0, dst, off + first, k - first);
+        head = (head + k) % data.length;
+        size -= k;
+        return k;
+    }
+
+    private void ensure(int needed) {
+        if (needed <= data.length) return;
+        int cap = data.length;
+        while (cap < needed) cap *= 2;
+        float[] nd = new float[cap];
+        int first = Math.min(size, data.length - head);
+        System.arraycopy(data, head, nd, 0, first);
+        if (first < size) System.arraycopy(data, 0, nd, first, size - first);
+        data = nd;
+        head = 0;
     }
 }
