@@ -48,3 +48,14 @@ Local build: `./gradlew :app:assembleDebug` (JDK 17 and the Android SDK).
 1. Install the APK, get your temporary root, load Zygisk Next + LSPosed.
 2. LSPosed → Modules → **VoxShift** on → tick the apps whose voice should change.
 3. Open VoxShift → Voice tab → pick an engine → press the power button.
+
+## Layout
+
+```
+core/         pure Java: wire protocol, resampler, pipeline, engines (tested)
+xposed-stub/  compile-only stubs of the Xposed API (LSPosed provides the real one at runtime)
+app/          Compose UI, foreground service, bridge server, root diagnostics, LSPosed hook
+server/       Python cloud server (tested) and converter plug-in interface
+tools/        make_test_model.py - toy ONNX model to check the on-device path
+docs/         PROTOCOL.md, ONDEVICE_MODELS.md
+```
