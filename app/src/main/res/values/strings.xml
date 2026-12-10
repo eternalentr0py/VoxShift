@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">VoxShift</string>
+    <string name="xposed_description">Sends the microphone audio of the apps you select to VoxShift for AI voice conversion. Nothing is written to the system.</string>
+    <string name="notif_channel">Voice bridge</string>
+    <string name="notif_title">VoxShift is running</string>
+    <string name="notif_text">Converting the voice of apps selected in LSPosed</string>
+    <string name="notif_stop">Stop</string>
+</resources>
