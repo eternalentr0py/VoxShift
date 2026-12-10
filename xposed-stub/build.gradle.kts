@@ -1,6 +1,5 @@
-// compileOnly stubs for the Xposed API. LSPosed supplies the real classes at runtime.
 plugins {
-    id("java-library")
+    `java-library`
 }
 
 java {
