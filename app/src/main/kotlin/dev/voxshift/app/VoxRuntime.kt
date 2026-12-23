@@ -27,6 +27,7 @@ object VoxRuntime {
         started = true
         val app = context.applicationContext
         store = SettingsStore(app)
+        dev.voxshift.app.engine.RvcModelCache.onChange = { store.bumpEngines() }
         hub = StatsHub()
         bridge = BridgeServer(store, hub)
         monitor = MonitorLoop(store, hub)

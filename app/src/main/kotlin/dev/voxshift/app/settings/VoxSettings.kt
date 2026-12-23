@@ -6,7 +6,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-enum class EngineKind { TEST, ONNX, CLOUD }
+enum class EngineKind { TEST, RVC, CLOUD }
 
 data class VoxSettings(
     val engine: EngineKind = EngineKind.TEST,
@@ -19,12 +19,18 @@ data class VoxSettings(
     val cloudHost: String = "",
     val cloudPort: Int = 47200,
     val cloudTls: Boolean = false,
-    val modelPath: String = "",
-    val modelConfigPath: String = "",
+    /** On-device RVC: voice model, ContentVec/HuBERT and RMVPE (all .onnx). */
+    val rvcModelPath: String = "",
+    val hubertPath: String = "",
+    val rmvpePath: String = "",
+    /** 0 = Fast, 1 = Balanced, 2 = Quality. */
+    val rvcPreset: Int = 1,
+    /** 0 = CPU, 1 = XNNPACK, 2 = NNAPI. */
+    val accel: Int = 0,
 ) {
     /** Everything except live parameters; when this changes engines must be rebuilt. */
     fun engineKey(): String =
-        listOf(engine, bufferMs, failOpen, cloudHost, cloudPort, cloudTls, modelPath, modelConfigPath)
+        listOf(engine, bufferMs, failOpen, cloudHost, cloudPort, cloudTls, rvcModelPath, hubertPath, rmvpePath, rvcPreset, accel)
             .joinToString("|")
 }
 
@@ -36,6 +42,11 @@ class SettingsStore(context: Context) {
 
     /** Bumped whenever a change requires running engines to be rebuilt. */
     val engineVersion = AtomicInteger(0)
+
+    /** Forces running engines to be rebuilt, e.g. when models finished loading. */
+    fun bumpEngines() {
+        engineVersion.incrementAndGet()
+    }
 
     @Synchronized
     fun update(block: (VoxSettings) -> VoxSettings) {
@@ -50,7 +61,7 @@ class SettingsStore(context: Context) {
     private fun load(): VoxSettings {
         val d = VoxSettings()
         return VoxSettings(
-            engine = runCatching { EngineKind.valueOf(prefs.getString("engine", d.engine.name)!!) }
+            engine = runCatching { EngineKind.valueOf(prefs.getString("engine", d.engine.name)!!.replace("ONNX", "RVC")) }
                 .getOrDefault(d.engine),
             pitch = prefs.getFloat("pitch", d.pitch),
             bufferMs = prefs.getInt("bufferMs", d.bufferMs),
@@ -58,8 +69,11 @@ class SettingsStore(context: Context) {
             cloudHost = prefs.getString("cloudHost", d.cloudHost) ?: "",
             cloudPort = prefs.getInt("cloudPort", d.cloudPort),
             cloudTls = prefs.getBoolean("cloudTls", d.cloudTls),
-            modelPath = prefs.getString("modelPath", d.modelPath) ?: "",
-            modelConfigPath = prefs.getString("modelConfigPath", d.modelConfigPath) ?: "",
+            rvcModelPath = prefs.getString("rvcModelPath", d.rvcModelPath) ?: "",
+            hubertPath = prefs.getString("hubertPath", d.hubertPath) ?: "",
+            rmvpePath = prefs.getString("rmvpePath", d.rmvpePath) ?: "",
+            rvcPreset = prefs.getInt("rvcPreset", d.rvcPreset).coerceIn(0, 2),
+            accel = prefs.getInt("accel", d.accel).coerceIn(0, 2),
         )
     }
 
@@ -72,8 +86,11 @@ class SettingsStore(context: Context) {
             .putString("cloudHost", s.cloudHost)
             .putInt("cloudPort", s.cloudPort)
             .putBoolean("cloudTls", s.cloudTls)
-            .putString("modelPath", s.modelPath)
-            .putString("modelConfigPath", s.modelConfigPath)
+            .putString("rvcModelPath", s.rvcModelPath)
+            .putString("hubertPath", s.hubertPath)
+            .putString("rmvpePath", s.rmvpePath)
+            .putInt("rvcPreset", s.rvcPreset)
+            .putInt("accel", s.accel)
             .apply()
     }
 }

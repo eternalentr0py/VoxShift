@@ -5,6 +5,8 @@ import dev.voxshift.app.settings.VoxSettings
 import dev.voxshift.core.engine.GranularPitchEngine
 import dev.voxshift.core.engine.PassthroughEngine
 import dev.voxshift.core.engine.RemoteEngine
+import dev.voxshift.core.engine.RvcEngine
+import dev.voxshift.core.rvc.RvcConfig
 import dev.voxshift.core.engine.SilenceEngine
 import dev.voxshift.core.engine.VoiceEngine
 import kotlin.math.ceil
@@ -34,8 +36,17 @@ object EngineFactory {
                     }
                 }
 
-                EngineKind.ONNX ->
-                    OnnxStreamEngine.create(s.modelPath, s.modelConfigPath, s.bufferMs, s.failOpen, s.pitch)
+                EngineKind.RVC -> {
+                    val models = RvcModelCache.modelsFor(s)
+                    if (models == null) {
+                        fallback(s, RvcModelCache.status.value.message.ifBlank { "Loading models…" })
+                    } else {
+                        val cfg = RvcConfig.preset(s.rvcPreset)
+                        val prefill = max(1, ceil(s.bufferMs / cfg.blockMs.toDouble()).toInt())
+                        RvcEngine(models, false, cfg, prefill, s.failOpen)
+                            .also { it.setParam("pitch", s.pitch.toDouble()) }
+                    }
+                }
             }
         } catch (t: Throwable) {
             fallback(s, t.message ?: t.javaClass.simpleName)

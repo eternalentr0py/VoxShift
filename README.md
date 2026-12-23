@@ -16,22 +16,23 @@ hook lives in memory inside the apps you choose and disappears when you reboot.
 
 | Part | Status |
 |---|---|
-| Audio core (resampling, framing, async engines, wire protocol) | Written in plain Java, **unit-tested** (12 tests), including a Java client talking to the real Python server |
+| Audio core (resampling, framing, async engines, wire protocol) | Written in plain Java, **unit-tested** (18 tests, including the streaming RVC engine against stand-in models), including a Java client talking to the real Python server |
 | Python server + converter plug-in interface | **Tested** (4 tests) |
-| Android app, UI, LSPosed hook, ONNX engine | **Written but never compiled or run** - there was no Android SDK where this was produced. Expect to fix a few compile errors on the first CI run; paste the log back and they are quick to fix |
-| Voice models | **Not included.** Real AI conversion needs a model you provide (see below) |
+| Android app, UI, LSPosed hook, ONNX Runtime adapter for RVC | **Written but never compiled or run** - there was no Android SDK where this was produced. Expect to fix a few compile errors on the first CI run; paste the log back and they are quick to fix |
+| Voice models | **Not included.** On-device AI needs three .onnx files you provide (see `docs/ONDEVICE_MODELS.md`). The real models have **never been run through this code** - only stand-ins were - so the first real test on your phone is the true test |
 
 The built-in "Test shifter" is a plain pitch shifter, not AI. It is there so you can prove the whole
 path works (app → hook → bridge → your ears) before spending time on a model.
 
 ## Engines
 
-* **Cloud AI** - the app streams 16 kHz audio to `server/voxshift_server.py` on a PC or server,
-  where you plug in the model (RVC-style, anything that turns audio into audio). Best quality, and
-  the realistic way to get real AI voices. See `server/README.md`.
-* **On-device AI** - runs a streaming ONNX model on the phone. You must supply a model that matches
-  the contract in `docs/ONDEVICE_MODELS.md`. Most popular voice-conversion systems do not export to
-  that shape directly, so treat this as a framework, not a ready-made feature.
+* **On-device AI** (main mode) - runs RVC voice conversion entirely on the phone: ContentVec/HuBERT +
+  RMVPE pitch + your RVC voice model, via ONNX Runtime, streamed in short blocks with a crossfade.
+  No PC, no network. You provide the three .onnx files (`docs/ONDEVICE_MODELS.md`). Quality/speed
+  presets and a CPU / XNNPACK / NNAPI choice with a built-in benchmark let you find what your phone
+  can run in real time. GPU/NPU is not automatically faster for these networks, so it is measured, not assumed.
+* **Cloud AI** - optional upgrade: stream to `server/voxshift_server.py` on a PC if you ever want
+  heavier models. See `server/README.md`.
 * **Test shifter** - built in, not AI.
 
 ## Build with GitHub Actions
@@ -77,6 +78,5 @@ core/         pure Java: wire protocol, resampler, pipeline, engines (tested)
 xposed-stub/  compile-only stubs of the Xposed API (LSPosed provides the real one at runtime)
 app/          Compose UI, foreground service, bridge server, root diagnostics, LSPosed hook
 server/       Python cloud server (tested) and converter plug-in interface
-tools/        make_test_model.py - toy ONNX model to check the on-device path
 docs/         PROTOCOL.md, ONDEVICE_MODELS.md
 ```

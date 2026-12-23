@@ -39,7 +39,12 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.voxshift.app.VoxRuntime
 import dev.voxshift.app.bridge.ConnectionTester
+import dev.voxshift.app.engine.RvcModelCache
 import dev.voxshift.app.settings.EngineKind
+import dev.voxshift.app.settings.VoxSettings
+import dev.voxshift.core.rvc.RvcConfig
+import kotlin.math.ceil
+import kotlin.math.max
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -77,15 +82,21 @@ fun VoiceScreen() {
     val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) monitoring = VoxRuntime.monitor.start()
     }
-    val modelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) scope.launch(Dispatchers.IO) {
-            copyToModels(ctx, uri)?.let { path -> store.update { it.copy(modelPath = path) } }
+    @Composable
+    fun picker(prefix: String, apply: (VoxSettings, String) -> VoxSettings) =
+        rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) scope.launch(Dispatchers.IO) {
+                copyToModels(ctx, uri, prefix)?.let { path -> store.update { apply(it, path) } }
+            }
         }
-    }
-    val configPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) scope.launch(Dispatchers.IO) {
-            copyToModels(ctx, uri)?.let { path -> store.update { it.copy(modelConfigPath = path) } }
-        }
+    val voicePicker = picker("voice") { st, p -> st.copy(rvcModelPath = p) }
+    val hubertPicker = picker("hubert") { st, p -> st.copy(hubertPath = p) }
+    val rmvpePicker = picker("rmvpe") { st, p -> st.copy(rmvpePath = p) }
+    val rvcStatus by RvcModelCache.status.collectAsStateWithLifecycle()
+    val bench by RvcModelCache.benchmark.collectAsStateWithLifecycle()
+    val benching by RvcModelCache.benchmarking.collectAsStateWithLifecycle()
+    LaunchedEffect(settings.engine, settings.rvcModelPath, settings.hubertPath, settings.rmvpePath, settings.accel) {
+        if (settings.engine == EngineKind.RVC) RvcModelCache.modelsFor(settings) // start loading as soon as it is set up
     }
 
     fun togglePower() {
@@ -183,13 +194,63 @@ fun VoiceScreen() {
 
             EngineCard(
                 title = "On-device AI",
-                description = "A streaming ONNX voice model running on this phone. You supply the model; see docs/ONDEVICE_MODELS.md.",
-                ready = settings.modelPath.isNotBlank() && settings.modelConfigPath.isNotBlank(),
-                selected = settings.engine == EngineKind.ONNX,
-                onSelect = { store.update { it.copy(engine = EngineKind.ONNX) } },
+                description = "RVC voice conversion running on this phone, no PC or network. You supply the three model files; see docs/ONDEVICE_MODELS.md.",
+                ready = settings.rvcModelPath.isNotBlank() && settings.hubertPath.isNotBlank() &&
+                    settings.rmvpePath.isNotBlank(),
+                selected = settings.engine == EngineKind.RVC,
+                onSelect = { store.update { it.copy(engine = EngineKind.RVC) } },
             ) {
-                FileRow("Model (.onnx)", settings.modelPath) { modelPicker.launch(arrayOf("*/*")) }
-                FileRow("Model config (.json)", settings.modelConfigPath) { configPicker.launch(arrayOf("application/json", "*/*")) }
+                FileRow("Voice model (.onnx)", settings.rvcModelPath) { voicePicker.launch(arrayOf("*/*")) }
+                FileRow("HuBERT / ContentVec (.onnx)", settings.hubertPath) { hubertPicker.launch(arrayOf("*/*")) }
+                FileRow("RMVPE pitch (.onnx)", settings.rmvpePath) { rmvpePicker.launch(arrayOf("*/*")) }
+
+                Text("Quality vs speed", fontWeight = FontWeight.Medium)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("Fast", "Balanced", "Quality").forEachIndexed { i, label ->
+                        Choice(label, settings.rvcPreset == i) { store.update { it.copy(rvcPreset = i) } }
+                    }
+                }
+                val cfg = RvcConfig.preset(settings.rvcPreset)
+                val prefill = max(1, ceil(settings.bufferMs / cfg.blockMs.toDouble()).toInt())
+                Text(
+                    "About ${(prefill + 1) * cfg.blockMs + cfg.delayMs()} ms delay. The phone must convert each " +
+                        "${cfg.blockMs} ms of speech in less than ${cfg.blockMs} ms.",
+                    color = VX.TextLo, fontSize = 12.sp,
+                )
+
+                Text("Run the networks on", fontWeight = FontWeight.Medium)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("CPU", "XNNPACK", "NNAPI").forEachIndexed { i, label ->
+                        Choice(label, settings.accel == i) { store.update { it.copy(accel = i) } }
+                    }
+                }
+                Text(
+                    "GPU/NPU is not automatically faster for these models. Use the benchmark to find what is fastest on this phone.",
+                    color = VX.TextLo, fontSize = 12.sp,
+                )
+
+                val loadColor = when (rvcStatus.phase) {
+                    RvcModelCache.Phase.READY -> VX.Mint
+                    RvcModelCache.Phase.ERROR -> VX.Rose
+                    else -> VX.TextLo
+                }
+                if (rvcStatus.message.isNotBlank()) Text(rvcStatus.message, color = loadColor, fontSize = 13.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedButton(
+                        enabled = !benching && settings.rvcModelPath.isNotBlank() &&
+                            settings.hubertPath.isNotBlank() && settings.rmvpePath.isNotBlank(),
+                        onClick = {
+                            scope.launch(Dispatchers.IO) {
+                                val best = RvcModelCache.runBenchmark(store.flow.value)
+                                if (best >= 0) store.update { it.copy(accel = best) }
+                            }
+                        },
+                    ) { Text(if (benching) "Benchmarking…" else "Benchmark") }
+                    if (rvcStatus.phase == RvcModelCache.Phase.ERROR) {
+                        OutlinedButton(onClick = { RvcModelCache.retry(settings) }) { Text("Retry load") }
+                    }
+                }
+                bench?.let { Text(it, color = VX.TextLo, fontSize = 12.sp) }
             }
 
             EngineCard(
@@ -310,6 +371,13 @@ private fun FileRow(label: String, path: String, onPick: () -> Unit) {
 }
 
 @Composable
+private fun Choice(label: String, on: Boolean, onPick: () -> Unit) {
+    OutlinedButton(onClick = onPick) {
+        Text(label, color = if (on) VX.Cyan else VX.TextHi, fontWeight = if (on) FontWeight.Bold else FontWeight.Normal)
+    }
+}
+
+@Composable
 private fun Preset(label: String, value: Float, current: Float, onPick: (Float) -> Unit) {
     val on = current == value
     OutlinedButton(onClick = { onPick(value) }) {
@@ -318,17 +386,29 @@ private fun Preset(label: String, value: Float, current: Float, onPick: (Float) 
 }
 
 /** Copies a picked file into the app's private storage and returns its path. */
-private fun copyToModels(ctx: Context, uri: Uri): String? {
+private fun copyToModels(ctx: Context, uri: Uri, prefix: String): String? {
     return try {
         var name = "model"
         ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
             if (c.moveToFirst()) name = c.getString(0) ?: name
         }
         name = name.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        if (!name.endsWith(".onnx", ignoreCase = true)) {
+            RvcModelCache.report("\"$name\" is not an .onnx file. VoxShift needs .onnx models (not .index or .pth).")
+            return null
+        }
         val dir = File(ctx.filesDir, "models").apply { mkdirs() }
-        val dest = File(dir, name)
-        ctx.contentResolver.openInputStream(uri)?.use { input ->
-            dest.outputStream().use { out -> input.copyTo(out) }
+        // a new name each time, so picking a different model with the same file name really reloads
+        val dest = File(dir, prefix + "_" + System.currentTimeMillis() + "_" + name)
+        val tmp = File(dir, dest.name + ".part")
+        val input = ctx.contentResolver.openInputStream(uri) ?: return null
+        input.use { i -> tmp.outputStream().use { out -> i.copyTo(out) } }
+        if (!tmp.renameTo(dest)) {
+            tmp.delete()
+            return null
+        }
+        dir.listFiles()?.forEach { f ->
+            if (f != dest && f.name.startsWith(prefix + "_")) f.delete()
         }
         dest.absolutePath
     } catch (e: Exception) {
