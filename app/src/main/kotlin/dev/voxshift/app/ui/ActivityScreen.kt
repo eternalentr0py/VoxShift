@@ -111,7 +111,7 @@ private fun SessionCard(s: SessionSnapshot) {
         )
         LevelBar("Mic in", s.inLevel, VX.Cyan)
         LevelBar("Voice out", s.outLevel, VX.Violet)
-        val ok = s.engineStatus == "ok" || s.engineStatus == "connected"
+        val ok = s.engineStatus.startsWith("ok") || s.engineStatus == "connected"
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Pill(s.engineStatus.take(40), if (ok) VX.Mint else VX.Amber)
             if (s.underruns > 0) Pill("${s.underruns} dropouts", VX.Amber)
