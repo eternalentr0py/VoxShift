@@ -281,10 +281,13 @@ public final class OrtRvcModels implements RvcModels {
         try {
             long[] fshape = {1, frames, channels};
             if (featsHalf) {
-                ShortBuffer sb = ShortBuffer.allocate(feats.length);
+                // ORT Android 1.19.x: FLOAT16 tensors must be created from a direct ByteBuffer
+                // (createTensor(env, ShortBuffer, shape, OnnxJavaType) is not available).
+                ByteBuffer bb = ByteBuffer.allocateDirect(feats.length * 2).order(ByteOrder.nativeOrder());
+                ShortBuffer sb = bb.asShortBuffer();
                 for (float v : feats) sb.put(Half.toHalf(v));
-                sb.rewind();
-                in.put("feats", OnnxTensor.createTensor(env, sb, fshape, OnnxJavaType.FLOAT16));
+                bb.rewind();
+                in.put("feats", OnnxTensor.createTensor(env, bb, fshape, OnnxJavaType.FLOAT16));
             } else {
                 in.put("feats", OnnxTensor.createTensor(env, FloatBuffer.wrap(feats), fshape));
             }
